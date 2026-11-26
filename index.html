@@ -90,13 +90,13 @@ function resize() {
 addEventListener('resize', resize); resize();
 
 // ---------------- tunables ----------------
-const P = { jet: 760, gravity: 230, drag: 2.6, turb: 0.35, spread: 0.12, assist: 0.6, hole: 0.6, tilt: 900, stir: 0.5 };
+const P = { jet: 760, gravity: 230, drag: 2.6, turb: 0.35, spread: 0.12, assist: 0.6, hole: 0.6, tilt: 900, stir: 0.5, solid: 0.1 };
 const tuneDefs = [
   ['jet', '물줄기 세기', 300, 1500, 10], ['gravity', '가라앉는 힘', 50, 600, 5],
   ['drag', '물 저항', 0.5, 6, 0.1], ['turb', '난류(흔들림)', 0, 1, 0.05],
   ['spread', '물줄기 퍼짐', 0, 0.4, 0.01], ['assist', '막대 흡착 보조', 0, 1.5, 0.05],
   ['hole', '꽂기 허용 범위', 0.3, 1, 0.05], ['tilt', '기울기 세기', 100, 2000, 50],
-  ['stir', '물살 퍼짐(멀리까지)', 0, 1, 0.05],
+  ['stir', '물살 퍼짐(멀리까지)', 0, 1, 0.05], ['solid', '꽂힌 고리의 물 영향', 0, 1, 0.05],
 ];
 const tuneEl = document.getElementById('tune');
 for (const [k, label, min, max, step] of tuneDefs) {
@@ -377,21 +377,21 @@ function step(dt) {
       const s = stakes[r.thr];
       r.x += (s.x - r.x) * Math.min(1, dt * 20); r.vx = 0;
     }
-    let ax = 0, ay = P.gravity, stirred = 0;
+    let ax = 0, ay = P.gravity, aw = 0, stirred = 0;
     for (const j of jets) {
       if (j.p < 0.02) continue;
       const dx = r.x - j.x, dy = H - r.y, w = 20 + dy * P.spread * 2;
       const infl = Math.exp(-Math.pow(dx / 170, 2)) * j.p;
       if (infl > 0.01) {
         const low = Math.max(0, 1 - dy / 240);
-        ay -= P.jet * P.stir * infl * (0.6 + 0.4 * low);
+        aw -= P.jet * P.stir * infl * (0.6 + 0.4 * low);
         ax += -Math.sign(dx) * P.jet * P.stir * 0.9 * infl * low + (Math.random() - 0.5) * P.jet * P.stir * 0.5 * infl;
         stirred = Math.max(stirred, infl);
       }
       if (Math.abs(dx) < w) {
         const f = 1 - Math.abs(dx) / w, hf = Math.pow(Math.max(0, 1 - dy / H), 0.6);
         const k = P.jet * j.p * f;
-        ay -= k * (0.3 + 0.7 * hf);
+        aw -= k * (0.3 + 0.7 * hf);
         ax += (dx / w) * k * 0.25 + (Math.random() - 0.5) * k * P.turb * 2;
       }
     }
@@ -400,6 +400,7 @@ function step(dt) {
       if (tilt.on) ax += tilt.x * P.tilt * k;
       ax += flow;
     } else ax = 0;
+    ay += aw * (r.thr !== null ? P.solid : 1);   // 꽂힌 고리는 물 영향 10%
     r.vx += ax * dt; r.vy += ay * dt;
     const dr = Math.exp(-P.drag * dt); r.vx *= dr; r.vy *= dr;
     r.x += r.vx * dt; r.y += r.vy * dt;
