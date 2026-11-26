@@ -1,0 +1,336 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>오션 물게임기 프로토타입</title>
+<style>
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; height: 100%; background: #ffe3ef; font-family: -apple-system, "Apple SD Gothic Neo", sans-serif; overscroll-behavior: none; }
+  body { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; user-select: none; -webkit-user-select: none; }
+  #console { background: #ff8fbd; border-radius: 36px 36px 60px 60px; padding: 14px 14px 18px; width: min(94vw, 440px); box-shadow: 0 8px 0 #e0649a, 0 14px 24px rgba(0,0,0,.2); }
+  #hud { display: flex; justify-content: space-between; color: #fff; font-weight: 700; font-size: 14px; padding: 0 6px 8px; text-shadow: 0 1px 0 rgba(0,0,0,.2); }
+  #screen { border-radius: 10px; overflow: hidden; border: 4px solid #ffd0e4; background: #000; line-height: 0; }
+  canvas { width: 100%; aspect-ratio: 3 / 4; touch-action: none; display: block; }
+  #btns { display: flex; justify-content: space-between; padding: 14px 18px 0; }
+  .btn { width: 88px; height: 88px; border-radius: 50%; border: 0; background: #ffe14a; box-shadow: 0 6px 0 #d9b51c, 0 10px 14px rgba(0,0,0,.25); touch-action: none; font-size: 22px; color: #b88f00; }
+  .btn.down { transform: translateY(5px); box-shadow: 0 1px 0 #d9b51c; background: #fff07a; }
+  #mid { color: #fff; font-size: 12px; text-align: center; align-self: center; line-height: 1.5; text-shadow: 0 1px 0 rgba(0,0,0,.2); }
+  details { width: min(94vw, 440px); font-size: 13px; color: #7a3a55; }
+  details label { display: grid; grid-template-columns: 90px 1fr 46px; gap: 8px; align-items: center; margin: 4px 0; }
+  button.small { font-size: 12px; padding: 4px 10px; border-radius: 8px; border: 0; background: #ff8fbd; color: #fff; }
+</style>
+</head>
+<body>
+<div id="console">
+  <div id="hud"><span id="hStage">STAGE 1</span><span id="hRings">0 / 0</span><span id="hTime">0.0s</span></div>
+  <div id="screen"><canvas id="c"></canvas></div>
+  <div id="btns">
+    <button class="btn" id="bL" aria-label="left">◀</button>
+    <div id="mid"><button class="small" id="tiltBtn">기울이기: 꺼짐</button><br>키보드 ← → / A L</div>
+    <button class="btn" id="bR" aria-label="right">▶</button>
+  </div>
+</div>
+<details>
+  <summary>조작감 튜닝 (슬라이더) <button class="small" id="reset">현재 스테이지 다시</button></summary>
+  <div id="tune"></div>
+</details>
+
+<script>
+const W = 360, H = 480;
+const cv = document.getElementById('c'), ctx = cv.getContext('2d');
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 3);
+  const w = cv.clientWidth;
+  cv.width = Math.round(w * dpr); cv.height = Math.round(w * dpr * H / W);
+  ctx.setTransform(cv.width / W, 0, 0, cv.height / H, 0, 0);
+}
+addEventListener('resize', resize); resize();
+
+// ---- tunables ----
+const P = { jet: 760, gravity: 230, drag: 2.6, turb: 0.35, spread: 0.12, assist: 0.6, hole: 0.6, tilt: 900 };
+const tuneDefs = [
+  ['jet', '물줄기 세기', 300, 1500, 10], ['gravity', '가라앉는 힘', 50, 600, 5],
+  ['drag', '물 저항', 0.5, 6, 0.1], ['turb', '난류(흔들림)', 0, 1, 0.05],
+  ['spread', '물줄기 퍼짐', 0, 0.4, 0.01], ['assist', '막대 흡착 보조', 0, 1.5, 0.05],
+  ['hole', '꽂기 허용 범위', 0.3, 1, 0.05], ['tilt', '기울기 세기', 100, 2000, 50],
+];
+const tuneEl = document.getElementById('tune');
+for (const [k, label, min, max, step] of tuneDefs) {
+  const l = document.createElement('label');
+  l.innerHTML = `${label}<input type="range" min="${min}" max="${max}" step="${step}" value="${P[k]}"><span>${P[k]}</span>`;
+  const inp = l.querySelector('input'), sp = l.querySelector('span');
+  inp.oninput = () => { P[k] = +inp.value; sp.textContent = inp.value; };
+  tuneEl.appendChild(l);
+}
+
+// ---- game state ----
+const R = 14, THICK = 7;
+const COLORS = ['#ff3b4d', '#2f6bff'];
+const jets = [{ x: W * 0.22, p: 0, on: false }, { x: W * 0.78, p: 0, on: false }];
+let stakes, rings, level = 1, state = 'play', t = 0, clearTimer = 0, parts = [], bubbles = [], fish = [];
+
+function startLevel() {
+  const per = Math.min(2 + level, 8), len = per * THICK + 16, top = H * 0.30;
+  stakes = [{ x: W * 0.36, top, len, color: 0 }, { x: W * 0.64, top, len, color: 1 }];
+  rings = [];
+  for (let i = 0; i < per * 2; i++) {
+    rings.push({
+      x: 40 + Math.random() * (W - 80), y: H - 40 - Math.random() * 90, vx: 0, vy: 0,
+      c: i % 2, thr: null, py: 0,
+    });
+  }
+  state = 'play'; t = 0; clearTimer = 0;
+  document.getElementById('hStage').textContent = 'STAGE ' + level;
+}
+for (let i = 0; i < 5; i++) fish.push({ x: Math.random() * W, y: 60 + Math.random() * 340, s: 26 + Math.random() * 22, v: (Math.random() > .5 ? 1 : -1) * (6 + Math.random() * 10), e: ['🐠', '🐟', '🐡', '🦀', '🐙'][i] });
+for (let i = 0; i < 18; i++) bubbles.push({ x: Math.random() * W, y: Math.random() * H, r: 2 + Math.random() * 4, v: 10 + Math.random() * 20 });
+
+// ---- audio ----
+let ac = null;
+function blip(f, d = .12) {
+  try {
+    ac = ac || new (window.AudioContext || window.webkitAudioContext)();
+    const o = ac.createOscillator(), g = ac.createGain();
+    o.frequency.value = f; o.type = 'triangle'; g.gain.value = .12;
+    g.gain.exponentialRampToValueAtTime(.001, ac.currentTime + d);
+    o.connect(g).connect(ac.destination); o.start(); o.stop(ac.currentTime + d);
+  } catch (e) {}
+}
+
+// ---- input ----
+let motionAsked = false;
+function askMotion() {   // iOS는 사용자 터치 직후에만 센서 권한을 물을 수 있음
+  if (motionAsked) return; motionAsked = true;
+  if (typeof DeviceOrientationEvent !== 'undefined' && typeof DeviceOrientationEvent.requestPermission === 'function') {
+    DeviceOrientationEvent.requestPermission().catch(() => {});
+  }
+}
+function bindBtn(el, idx) {
+  const set = v => { jets[idx].on = v; el.classList.toggle('down', v); if (v) blip(180 + idx * 40, .06); };
+  el.addEventListener('pointerdown', e => { e.preventDefault(); askMotion(); el.setPointerCapture(e.pointerId); set(true); });
+  for (const ev of ['pointerup', 'pointercancel', 'lostpointercapture']) el.addEventListener(ev, () => set(false));
+  el.addEventListener('contextmenu', e => e.preventDefault());
+  return set;
+}
+const setL = bindBtn(document.getElementById('bL'), 0), setR = bindBtn(document.getElementById('bR'), 1);
+const keysL = ['ArrowLeft', 'KeyA', 'KeyZ'], keysR = ['ArrowRight', 'KeyL', 'Slash'];
+addEventListener('keydown', e => { if (e.repeat) return; if (keysL.includes(e.code)) setL(true); if (keysR.includes(e.code)) setR(true); });
+addEventListener('keyup', e => { if (keysL.includes(e.code)) setL(false); if (keysR.includes(e.code)) setR(false); });
+cv.addEventListener('pointerdown', () => { if (state === 'clear' && clearTimer > 0.6) { level++; startLevel(); } });
+document.getElementById('reset').onclick = e => { e.preventDefault(); startLevel(); };
+
+// ---- tilt ----
+const tilt = { on: false, x: 0, y: 0, tx: 0, ty: 0, base: null, gyro: false };
+const tiltBtn = document.getElementById('tiltBtn');
+function onOrient(e) {
+  if (e.gamma == null) return;
+  tilt.gyro = true;
+  if (tilt.base === null) tilt.base = e.beta;           // 켠 순간 자세를 기준으로 보정
+  tilt.tx = Math.max(-1, Math.min(1, e.gamma / 30));
+  tilt.ty = Math.max(-1, Math.min(1, (e.beta - tilt.base) / 30));
+}
+function onMouseTilt(e) {
+  if (tilt.gyro) return;
+  const r = cv.getBoundingClientRect();
+  tilt.tx = Math.max(-1, Math.min(1, ((e.clientX - r.left) / r.width - .5) * 2));
+  tilt.ty = Math.max(-1, Math.min(1, ((e.clientY - r.top) / r.height - .5) * 2));
+}
+tiltBtn.onclick = async e => {
+  e.preventDefault();
+  if (!tilt.on) {
+    if (window.DeviceOrientationEvent && typeof DeviceOrientationEvent.requestPermission === 'function') {
+      try { if (await DeviceOrientationEvent.requestPermission() !== 'granted') return; } catch (err) { return; }
+    }
+    tilt.on = true; tilt.base = null; tilt.gyro = false;
+    addEventListener('deviceorientation', onOrient);
+    cv.addEventListener('pointermove', onMouseTilt);
+  } else {
+    tilt.on = false; tilt.tx = tilt.ty = 0;
+    removeEventListener('deviceorientation', onOrient);
+    cv.removeEventListener('pointermove', onMouseTilt);
+  }
+  tiltBtn.textContent = '기울이기: ' + (tilt.on ? '켜짐' : '꺼짐');
+};
+
+// ---- physics ----
+function step(dt) {
+  for (const j of jets) j.p += ((j.on ? 1 : 0) - j.p) * Math.min(1, dt * 12);
+
+  for (const r of rings) {
+    r.py = r.y;
+    if (r.thr !== null) {
+      const s = stakes[r.thr];
+      r.x += (s.x - r.x) * Math.min(1, dt * 20); r.vx = 0;
+    }
+    let ax = 0, ay = P.gravity;
+    for (const j of jets) {
+      if (j.p < 0.02) continue;
+      const dx = r.x - j.x, dy = H - r.y, w = 20 + dy * P.spread * 2;
+      if (Math.abs(dx) < w) {
+        const f = 1 - Math.abs(dx) / w, hf = Math.pow(Math.max(0, 1 - dy / (H * 1.0)), 0.6);
+        const k = P.jet * j.p * f;
+        ay -= k * (0.3 + 0.7 * hf);
+        ax += (dx / w) * k * 0.25 + (Math.random() - 0.5) * k * P.turb * 2;
+      }
+    }
+    if (tilt.on && r.thr === null) { ax += tilt.x * P.tilt; ay += tilt.y * P.tilt; }
+    if (r.thr !== null) ax = 0;
+    r.vx += ax * dt; r.vy += ay * dt;
+    const dr = Math.exp(-P.drag * dt); r.vx *= dr; r.vy *= dr;
+    r.x += r.vx * dt; r.y += r.vy * dt;
+
+    // walls
+    if (r.x < R) { r.x = R; r.vx = Math.abs(r.vx) * .4; }
+    if (r.x > W - R) { r.x = W - R; r.vx = -Math.abs(r.vx) * .4; }
+    if (r.y < R) { r.y = R; r.vy = Math.abs(r.vy) * .4; }
+    if (r.y > H - R) { r.y = H - R; r.vy = -Math.abs(r.vy) * .3; }
+  }
+
+  // ring-ring collisions (free rings only)
+  for (let i = 0; i < rings.length; i++) for (let k = i + 1; k < rings.length; k++) {
+    const a = rings[i], b = rings[k];
+    if (a.thr !== null || b.thr !== null) continue;
+    const dx = b.x - a.x, dy = b.y - a.y, d = Math.hypot(dx, dy), m = R * 1.7;
+    if (d < m && d > 0.001) {
+      const nx = dx / d, ny = dy / d, o = (m - d) / 2;
+      a.x -= nx * o; a.y -= ny * o; b.x += nx * o; b.y += ny * o;
+      const rv = (b.vx - a.vx) * nx + (b.vy - a.vy) * ny;
+      if (rv < 0) { const im = -rv * .6; a.vx -= nx * im; a.vy -= ny * im; b.vx += nx * im; b.vy += ny * im; }
+    }
+  }
+
+  // threading
+  for (const r of rings) {
+    if (r.thr === null) {
+      for (let si = 0; si < stakes.length; si++) {
+        const s = stakes[si], dx = s.x - r.x;
+        const above = r.y < s.top + 2 && r.y > s.top - 34;
+        if (r.c === s.color) {
+          // soft magnet assist while hovering just over the tip
+          if (above && Math.abs(dx) < 30) r.vx += dx * P.assist * 14 * dt * (r.vy > -60 ? 1 : 0.2);
+          if (r.py < s.top && r.y >= s.top && Math.abs(dx) < R * P.hole) {
+            r.thr = si; r.vy *= .3; blip(660 + r.c * 120, .15);
+          }
+        } else if (r.py < s.top && r.y >= s.top && Math.abs(dx) < R * 0.7) {
+          r.vx += (dx > 0 ? -1 : 1) * 70; // wrong color bounces away
+        }
+      }
+    } else {
+      const s = stakes[r.thr];
+      if (r.y < s.top) { r.thr = null; }
+    }
+  }
+  // stack on stakes
+  for (let si = 0; si < stakes.length; si++) {
+    const s = stakes[si], list = rings.filter(r => r.thr === si).sort((a, b) => b.y - a.y);
+    list.forEach((r, i) => {
+      const maxY = s.top + s.len - 4 - i * THICK;
+      if (r.y > maxY) { r.y = maxY; if (r.vy > 0) r.vy = 0; }
+    });
+  }
+
+  // clear check
+  if (state === 'play') {
+    if (rings.every(r => r.thr !== null)) { clearTimer += dt; if (clearTimer > 0.8) { state = 'clear'; clearTimer = 0; blip(880, .3); setTimeout(() => blip(1175, .4), 150); } }
+    else clearTimer = 0;
+  } else clearTimer += dt;
+}
+
+function update(dt) {
+  if (state === 'play') t += dt;
+  const tk = Math.min(1, dt * 10); tilt.x += (tilt.tx - tilt.x) * tk; tilt.y += (tilt.ty - tilt.y) * tk;
+  const sub = 3; for (let i = 0; i < sub; i++) step(dt / sub);
+
+  for (let i = 0; i < jets.length; i++) {
+    const j = jets[i];
+    if (j.p > 0.1) for (let n = 0; n < 3; n++) {
+      const a = (Math.random() - 0.5) * 0.5;
+      parts.push({ x: j.x + (Math.random() - .5) * 10, y: H - 4, vx: Math.sin(a) * 280, vy: -(320 + Math.random() * 380) * j.p, l: .5 + Math.random() * .4, m: .9 });
+    }
+  }
+  for (const p of parts) { p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 300 * dt; p.l -= dt; }
+  parts = parts.filter(p => p.l > 0 && p.y > 0);
+  for (const b of bubbles) { b.y -= b.v * dt; if (b.y < -10) { b.y = H + 10; b.x = Math.random() * W; } }
+  for (const f of fish) { f.x += f.v * dt; if (f.x > W + 40) f.x = -40; if (f.x < -40) f.x = W + 40; }
+}
+
+// ---- render ----
+function drawRing(r) {
+  ctx.save(); ctx.translate(r.x, r.y);
+  if (r.thr !== null) ctx.scale(1, 0.42);
+  ctx.lineWidth = 6; ctx.strokeStyle = COLORS[r.c];
+  ctx.beginPath(); ctx.arc(0, 0, R - 3, 0, 7); ctx.stroke();
+  ctx.lineWidth = 1.6; ctx.strokeStyle = 'rgba(255,255,255,.55)';
+  ctx.beginPath(); ctx.arc(-.5, -.8, R - 4.2, Math.PI * 1.05, Math.PI * 1.6); ctx.stroke();
+  ctx.restore();
+}
+function render() {
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, '#7fd8ff'); g.addColorStop(.6, '#3fa4e6'); g.addColorStop(1, '#2a6fc0');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  // sand
+  ctx.fillStyle = '#f2cf7a'; ctx.fillRect(0, H - 26, W, 26);
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  for (const f of fish) { ctx.globalAlpha = .55; ctx.font = f.s + 'px serif'; ctx.save(); ctx.translate(f.x, f.y); if (f.v < 0) ctx.scale(-1, 1); ctx.fillText(f.e, 0, 0); ctx.restore(); }
+  ctx.globalAlpha = 1;
+  ctx.font = '40px serif'; ctx.fillText('🪸', 40, H - 28); ctx.fillText('🌿', W - 40, H - 28);
+  ctx.fillStyle = 'rgba(255,255,255,.35)';
+  for (const b of bubbles) { ctx.beginPath(); ctx.arc(b.x, b.y, b.r, 0, 7); ctx.fill(); }
+
+  // stakes
+  for (const s of stakes) {
+    ctx.strokeStyle = 'rgba(255,255,255,.85)'; ctx.lineWidth = 4; ctx.lineCap = 'round';
+    ctx.beginPath(); ctx.moveTo(s.x, s.top); ctx.lineTo(s.x, s.top + s.len); ctx.stroke();
+    ctx.fillStyle = COLORS[s.color];
+    ctx.beginPath(); ctx.arc(s.x, s.top, 5, 0, 7); ctx.fill();
+    // hint ring ghost
+    ctx.globalAlpha = .35 + .2 * Math.sin(performance.now() / 300);
+    ctx.strokeStyle = COLORS[s.color]; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.ellipse(s.x, s.top - 14, R - 3, (R - 3) * .42, 0, 0, 7); ctx.stroke();
+    ctx.globalAlpha = 1;
+  }
+  // water jets
+  for (const p of parts) { ctx.globalAlpha = Math.max(0, p.l) * p.m; ctx.fillStyle = '#e8fbff'; ctx.beginPath(); ctx.arc(p.x, p.y, 2.2 + p.l * 3, 0, 7); ctx.fill(); }
+  ctx.globalAlpha = 1;
+  // nozzles
+  ctx.fillStyle = '#ff8fbd';
+  for (const j of jets) { ctx.beginPath(); ctx.roundRect(j.x - 8, H - 12, 16, 12, 3); ctx.fill(); }
+
+  // rings: free first, threaded on top
+  for (const r of rings) if (r.thr === null) drawRing(r);
+  for (const r of rings) if (r.thr !== null) drawRing(r);
+
+  if (tilt.on) {
+    ctx.fillStyle = 'rgba(255,255,255,.8)';
+    ctx.beginPath(); ctx.arc(W / 2 + tilt.x * 40, 14 + tilt.y * 6, 5, 0, 7); ctx.fill();
+    ctx.strokeStyle = 'rgba(255,255,255,.4)'; ctx.lineWidth = 1.5;
+    ctx.beginPath(); ctx.moveTo(W / 2 - 46, 14); ctx.lineTo(W / 2 + 46, 14); ctx.stroke();
+  }
+  if (state === 'clear') {
+    ctx.fillStyle = 'rgba(0,0,0,.45)'; ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = '#fff'; ctx.font = 'bold 34px -apple-system, sans-serif';
+    ctx.fillText('STAGE CLEAR!', W / 2, H / 2 - 20);
+    ctx.font = '18px -apple-system, sans-serif';
+    ctx.fillText(t.toFixed(1) + '초', W / 2, H / 2 + 16);
+    if (clearTimer > .6) ctx.fillText('화면을 탭하면 다음 스테이지', W / 2, H / 2 + 48);
+  }
+  document.getElementById('hRings').textContent = rings.filter(r => r.thr !== null).length + ' / ' + rings.length;
+  document.getElementById('hTime').textContent = t.toFixed(1) + 's';
+}
+
+let last = performance.now();
+function loop(now) {
+  const dt = Math.min(0.033, (now - last) / 1000); last = now;
+  update(dt); render(); requestAnimationFrame(loop);
+}
+// 기본값: 기울이기 켜짐 (센서가 없으면 마우스/손가락 위치가 기울기)
+tilt.on = true;
+addEventListener('deviceorientation', onOrient);
+cv.addEventListener('pointermove', onMouseTilt);
+for (const ev of ['pointerup', 'pointercancel', 'pointerleave']) cv.addEventListener(ev, e => { if (e.pointerType === 'touch' && !tilt.gyro) tilt.tx = tilt.ty = 0; });
+tiltBtn.textContent = '기울이기: 켜짐';
+startLevel(); requestAnimationFrame(loop);
+</script>
+</body>
+</html>
